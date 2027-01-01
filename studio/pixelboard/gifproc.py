@@ -157,7 +157,8 @@ def render(src: SourceGif, placement: Placement, arr: layout.Arrangement) -> lis
         raise GifError("GIF 的可見範圍太小，無法分給每塊面板")
     xs, ys = _edges(left, right, cols), _edges(top, bottom, rows)
     panels = {p.index: p for p in arr.panels}
-    pw, ph = layout.panel_size(panels[order[0]].rotation)  # grid_shape guarantees one rotation
+    first = panels[order[0]]
+    pw, ph = layout.panel_size(first.rotation, first.height)  # grid_shape guarantees one rotation and size
     widest = max(xs[i + 1] - xs[i] for i in range(cols))
     tallest = max(ys[i + 1] - ys[i] for i in range(rows))
     fit = min(pw / widest, ph / tallest)  # one common scale for every panel

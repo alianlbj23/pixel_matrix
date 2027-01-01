@@ -185,6 +185,13 @@ button.attention { outline: 2px solid var(--warn); animation: attention 0.8s eas
 .tile .arrow.up-90 { right: 3px; top: 50%; transform: translateY(-50%); }
 .tile .arrow.up-180 { bottom: 2px; left: 50%; transform: translateX(-50%); }
 .tile .arrow.up-270 { left: 3px; top: 50%; transform: translateY(-50%); }
+.tile .size {
+  position: absolute; right: 2px; bottom: 2px; padding: 0 3px; line-height: 1.3;
+  background: #1b355f; color: #cfe0ff; border: 1px solid #6f9eff; border-radius: 3px;
+  font-weight: 600; cursor: pointer;
+}
+.tile .size:hover { background: #24477f; }
+.tile.ghost .size { visibility: hidden; }
 .warning { color: var(--warn); font-size: 13px; margin: 6px 0 0; }
 .warning[hidden] { display: none; }
 

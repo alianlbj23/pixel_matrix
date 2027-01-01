@@ -51,6 +51,29 @@ def opener(fake):
     return lambda: fake
 
 
+class IdentifyHeightsTest(unittest.TestCase):
+    def test_identify_sends_heights_when_a_panel_is_64(self):
+        fake = FakeSerial([b"PXB OK IDENTIFY 2\r\n"])
+        serialcmd.identify("COM11", 2, open_serial=opener(fake), timeout=0.5, heights=[32, 64])
+        self.assertEqual(fake.written, b"PXB IDENTIFY 2 32 64\n")
+
+    def test_identify_all_32_keeps_old_command(self):
+        fake = FakeSerial([b"PXB OK IDENTIFY 2\r\n"])
+        serialcmd.identify("COM11", 2, open_serial=opener(fake), timeout=0.5, heights=[32, 32])
+        self.assertEqual(fake.written, b"PXB IDENTIFY 2\n")  # firmware 1.2.0 only knows this form
+
+    def test_identify_old_firmware_rejects_heights(self):
+        fake = FakeSerial([b"PXB ERR too many arguments\r\n"])
+        with self.assertRaises(serialcmd.NeedsFirmwareError):
+            serialcmd.identify("COM11", 1, open_serial=opener(fake), timeout=0.5, heights=[64])
+
+    def test_identify_bad_heights(self):
+        for heights in ([32], [32, 48], [32, "64"], [32, True], "3264"):
+            with self.subTest(heights=heights):
+                with self.assertRaises(ValueError):
+                    serialcmd.identify("COM11", 2, open_serial=opener(FakeSerial()), timeout=0.05, heights=heights)
+
+
 class IdentifyTest(unittest.TestCase):
     def test_identify_ok(self):
         fake = FakeSerial([b"I (1234) main: gif ok\r\n", b"PXB OK IDEN", b"TIFY 2\r\n"])

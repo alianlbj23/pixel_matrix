@@ -38,6 +38,22 @@ def _check_count(n) -> None:
         raise ValueError(f"panel count must be an int 1..{layout.MAX_PANELS}, got {n!r}")
 
 
+def _check_heights(n: int, heights) -> None:
+    if not isinstance(heights, (list, tuple)) or len(heights) != n:
+        raise ValueError(f"heights must be a list of {n} panel heights, got {heights!r}")
+    for h in heights:
+        if isinstance(h, bool) or not isinstance(h, int) or h not in layout.PANEL_HEIGHTS:
+            raise ValueError(f"panel height must be one of {layout.PANEL_HEIGHTS}, got {h!r}")
+
+
+def command(n: int, heights=None) -> str:
+    """The IDENTIFY line. Heights are sent only when a panel is not 64x32, so firmware 1.2.0
+    (which rejects extra arguments) still works for all-64x32 chains."""
+    if heights is None or all(h == layout.PANEL_H for h in heights):
+        return f"PXB IDENTIFY {n}\n"
+    return f"PXB IDENTIFY {n} {' '.join(str(h) for h in heights)}\n"
+
+
 def _open(port: str, open_serial: Callable):
     ser = open_serial()
     ser.port = port
@@ -77,20 +93,33 @@ def _read_reply(ser, n: int, timeout: float) -> str:
     raise NeedsFirmwareError()
 
 
-def identify(port: str, n: int, open_serial: Callable = serial.Serial, timeout: float = 1.5) -> str:
+def identify(port: str, n: int, open_serial: Callable = serial.Serial, timeout: float = 1.5, *,
+             heights=None) -> str:
     """Asks the firmware to show each panel's number and "up" arrow; returns a message for the user.
 
-    Raises NeedsFirmwareError when the firmware does not answer within `timeout` seconds or does
-    not take the command at all (write timeout), BoardError (plain-language message) when the port
-    cannot be used or the firmware answers with an error. ValueError for a bad n.
+    heights: one panel height (32 or 64) per panel, None for all 64x32.
+    Raises NeedsFirmwareError when the firmware does not answer within `timeout` seconds, does
+    not take the command at all (write timeout) or is too old for panel heights; BoardError
+    (plain-language message) when the port cannot be used or the firmware answers with an error.
+    ValueError for a bad n or heights.
     """
     _check_count(n)
+    if heights is not None:
+        _check_heights(n, heights)
+    line = command(n, heights)
     ser = None
     try:
         ser = _open(port, open_serial)
         ser.reset_input_buffer()
-        ser.write(f"PXB IDENTIFY {n}\n".encode("ascii"))
-        _read_reply(ser, n, timeout)
+        ser.write(line.encode("ascii"))
+        try:
+            _read_reply(ser, n, timeout)
+        except BoardError as exc:
+            # Firmware 1.2.0 answers "ERR too many arguments" to a line with heights.
+            if line.count(" ") > 2 and "too many arguments" in exc.user_message:
+                log.warning("firmware does not take panel heights: %s", exc.user_message)
+                raise NeedsFirmwareError() from exc
+            raise
     except BoardError:
         raise
     except serial.SerialTimeoutException as exc:

@@ -10,11 +10,12 @@
 // ---------------------------------------------------------------------------
 constexpr bool kPanelClkPhase = false;
 
-// Panel resolution (Waveshare RGB-Matrix-P3-64x32). Two panels daisy-chained with a HUB75
-// ribbon (panel 1 OUT -> panel 2 IN) form one 128x32 canvas; x 0..63 / 64..127 per panel.
-// The chain count and brightness normally come from the PXG1 animation in the `gif` partition
-// (written by PixelBoard Studio); kPanelChain / kPanelBrightness are only the fallback used when
-// that partition is empty or invalid. menu.sh "Convert GIF" reads kPanelChain as its default.
+// Panel resolution. Every panel is 64 wide; each is 64x32 (1/16 scan) or 64x64 (1/32 scan, uses E).
+// Panels are daisy-chained with HUB75 ribbons (panel 1 OUT -> panel 2 IN); panel i is x 64i..64i+63.
+// The chain count, each panel's height and the brightness normally come from the PXG animation in
+// the `gif` partition (written by PixelBoard Studio); kPanelChain / kPanelHeight / kPanelBrightness
+// are only the fallback (kPanelChain panels of 64 x kPanelHeight) used when that partition is empty
+// or invalid. menu.sh "Convert GIF" reads kPanelChain as its default.
 constexpr uint16_t kPanelWidth = 64;
 constexpr uint16_t kPanelHeight = 32;
 constexpr uint16_t kPanelChain = 2;
@@ -37,7 +38,7 @@ constexpr int8_t kPinA = 18;
 constexpr int8_t kPinB = 8;
 constexpr int8_t kPinC = 3;
 constexpr int8_t kPinD = 42;
-constexpr int8_t kPinE = 9;  // only used by 64-row panels; unused on 64x32
+constexpr int8_t kPinE = 9;  // toggles only when a 64x64 panel is in the chain; held low otherwise
 constexpr int8_t kPinLat = 40;
 constexpr int8_t kPinOe = 2;
 constexpr int8_t kPinClk = 41;

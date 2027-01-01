@@ -138,6 +138,7 @@ class ApiTestCase(unittest.TestCase):
         FakeFlasher.instances.clear()
         FakeFlasher.on_piece = None
         self.identify_calls = []
+        self.identify_heights = []
         self.identify_error = None
         self.clock = FakeClock()
         self.api = self.make_api()
@@ -148,8 +149,9 @@ class ApiTestCase(unittest.TestCase):
         FakeFlasher.on_piece = None
         self._tmp.cleanup()
 
-    def fake_identify(self, port, n):
+    def fake_identify(self, port, n, heights=None):
         self.identify_calls.append((port, n))
+        self.identify_heights.append(heights)
         if self.identify_error:
             raise self.identify_error
         return f"已在 {n} 塊面板上顯示編號"
@@ -175,9 +177,9 @@ class GifApiTest(ApiTestCase):
         prev = self.api.render_preview(PLACEMENT)
         self.assertTrue(prev["ok"], prev)
         self.assertEqual((prev["width"], prev["height"], prev["brightness"]), (128, 32, 90))
-        self.assertEqual(prev["max_frames"], pxg.max_frames(2))
-        self.assertEqual(prev["panels"], [{"index": 0, "x": 0, "y": 0, "w": 64, "h": 32, "rotation": 0},
-                                          {"index": 1, "x": 64, "y": 0, "w": 64, "h": 32, "rotation": 0}])
+        self.assertEqual(prev["max_frames"], pxg.max_frames([32] * 2))
+        self.assertEqual(prev["panels"], [{"index": 0, "x": 0, "y": 0, "w": 64, "h": 32, "rotation": 0, "height": 32},
+                                          {"index": 1, "x": 64, "y": 0, "w": 64, "h": 32, "rotation": 0, "height": 32}])
         self.assertEqual([f["ms"] for f in prev["frames"]], [120, 80])
         self.assertEqual(len(base64.b64decode(prev["frames"][0]["rgb_b64"])), 128 * 32 * 3)
 
@@ -219,8 +221,31 @@ class GifApiTest(ApiTestCase):
         self.assertTrue(self.api.set_panel_count(8)["ok"])
         res = self.api.render_preview(PLACEMENT)
         self.assertFalse(res["ok"])
-        self.assertEqual(res["message"], f"目前 8 塊面板最多 {pxg.max_frames(8)} 格，這個 GIF 有 64 格")
+        self.assertEqual(res["message"], f"目前 8 塊面板最多 {pxg.max_frames([32] * 8)} 格，這個 GIF 有 64 格")
         self.assertIn("最多", self.api.prepare_flash(PLACEMENT, None)["message"])
+
+    def test_preview_frame_limit_after_switch_to_64(self):
+        frames = [Image.new("RGB", (16, 8), (i * 3, 255 - i * 3, i)) for i in range(40)]
+        path = self.dir / "forty.gif"
+        frames[0].save(path, save_all=True, append_images=frames[1:], duration=50, loop=0)
+        self.assertEqual(self.api.open_gif(str(path))["frames"], 40)
+        self.assertTrue(self.api.set_panel_count(8)["ok"])
+        self.assertTrue(self.api.render_preview(PLACEMENT)["ok"])  # 8 x 64x32: 63 frames fit
+        for i in range(8):
+            self.assertTrue(self.api.set_panel_height(i, 64)["ok"])
+        res = self.api.render_preview(PLACEMENT)
+        self.assertFalse(res["ok"])
+        self.assertIn("最多 31 格", res["message"])
+
+    def test_preview_mixed_sizes(self):
+        self.assertTrue(self.api.open_gif(str(self.gif))["ok"])
+        self.api.set_panel_count(2)
+        self.assertTrue(self.api.set_panel_height(1, 64)["ok"])
+        res = self.api.render_preview(PLACEMENT)
+        self.assertTrue(res["ok"])
+        self.assertEqual((res["width"], res["height"]), (128, 64))
+        self.assertEqual([(p["w"], p["h"], p["height"]) for p in res["panels"]], [(64, 32, 32), (64, 64, 64)])
+        self.assertEqual(res["max_frames"], pxg.max_frames([32, 64]))
 
     def test_preview_blank_between_panels(self):
         self.api.open_gif(str(self.gif))
@@ -278,14 +303,15 @@ class ArrangementApiTest(ApiTestCase):
     def test_default_is_one_panel(self):
         res = self.api.get_arrangement()
         self.assertEqual(res, {"ok": True, "arrangement": layout.to_dict(layout.preset("row", 1)), "grid": True,
-                               "max_frames": pxg.max_frames(1), "power_warning": False})
+                               "max_frames": pxg.max_frames([32]), "power_warning": False, "mixed": False,
+                               "tall_panels": False})
 
     def test_arrangement_api_persists(self):
         res = self.api.set_panel_count(3)
         self.assertTrue(res["ok"], res)
         self.assertEqual(len(res["arrangement"]["panels"]), 3)
         self.assertTrue(res["power_warning"])
-        self.assertEqual(res["max_frames"], pxg.max_frames(3))
+        self.assertEqual(res["max_frames"], pxg.max_frames([32] * 3))
         self.assertEqual(layout.load(self.layout_path), layout.preset("row", 3))
         res = self.api.rotate_panel(2)
         self.assertEqual(res["arrangement"]["panels"][2]["rotation"], 90)
@@ -302,7 +328,7 @@ class ArrangementApiTest(ApiTestCase):
         self.api.set_panel_count(2)
         res = self.api.move_panel(1, 5, 37)  # within 8 px of "below panel 0, left edges aligned"
         self.assertTrue(res["ok"], res)
-        self.assertEqual(res["arrangement"]["panels"][1], {"index": 1, "x": 0, "y": 32, "rotation": 0})
+        self.assertEqual(res["arrangement"]["panels"][1], {"index": 1, "x": 0, "y": 32, "rotation": 0, "height": 32})
         self.assertTrue(res["grid"])
         self.assertEqual(layout.load(self.layout_path).panels[1], layout.Panel(1, 0, 32, 0))
 
@@ -357,7 +383,7 @@ class ArrangementApiTest(ApiTestCase):
         self.assertTrue(self.api.set_panel_count(2.0)["ok"])
         res = self.api.move_panel(1.0, 0.0, 32.0)
         self.assertTrue(res["ok"], res)
-        self.assertEqual(res["arrangement"]["panels"][1], {"index": 1, "x": 0, "y": 32, "rotation": 0})
+        self.assertEqual(res["arrangement"]["panels"][1], {"index": 1, "x": 0, "y": 32, "rotation": 0, "height": 32})
 
     def test_canvas_size_capped(self):
         self.api.set_panel_count(2)
@@ -387,7 +413,72 @@ class ArrangementApiTest(ApiTestCase):
         self.assertEqual(len(res["arrangement"]["panels"]), 2)
 
 
+class PanelHeightApiTest(ApiTestCase):
+    def test_set_panel_height_ok(self):
+        self.api.set_panel_count(2)
+        res = self.api.set_panel_height(1, 64)
+        self.assertTrue(res["ok"])
+        self.assertEqual([p["height"] for p in res["arrangement"]["panels"]], [32, 64])
+        self.assertTrue(res["mixed"])
+        self.assertEqual(res["max_frames"], pxg.max_frames([32, 64]))
+        self.assertEqual(layout.heights(layout.load(self.layout_path)), [32, 64])  # saved
+        self.assertFalse(self.api.set_panel_height(1, 32)["mixed"])
+
+    def test_set_panel_height_overlap_returns_message(self):
+        self.api.apply_preset("column")
+        self.api.set_panel_count(2)
+        self.api.apply_preset("column")
+        res = self.api.set_panel_height(0, 64)
+        self.assertFalse(res["ok"])
+        self.assertIn("重疊", res["message"])
+        self.assertEqual([p["height"] for p in self.api.get_arrangement()["arrangement"]["panels"]], [32, 32])
+
+    def test_set_panel_height_bad_values(self):
+        self.api.set_panel_count(2)
+        for index, height in ((0, 48), (0, "64"), (0, True), (0, None), (5, 64), (-1, 64), ("0", 64)):
+            with self.subTest(index=index, height=height):
+                res = self.api.set_panel_height(index, height)
+                self.assertFalse(res["ok"])
+                self.assertTrue(res["message"])
+        self.assertTrue(self.api.set_panel_height(0, 64.0)["ok"])  # JS numbers arrive as floats
+
+    def test_apply_preset_keeps_heights(self):
+        self.api.set_panel_count(3)
+        self.api.set_panel_height(1, 64)
+        res = self.api.apply_preset("column")
+        self.assertTrue(res["ok"])
+        panels = res["arrangement"]["panels"]
+        self.assertEqual([(p["y"], p["height"]) for p in panels], [(0, 32), (32, 64), (96, 32)])
+
+    def test_mixed_flag_in_arrangement_state(self):
+        self.assertFalse(self.api.get_arrangement()["mixed"])
+
+    def test_tall_panels_flag_even_without_mixing(self):
+        # One 64x64 setting already drives HUB75 pin E, so the pin 8 warning must show even when
+        # every panel is (or was mistakenly set to) 64x64.
+        self.assertFalse(self.api.get_arrangement()["tall_panels"])
+        res = self.api.set_panel_height(0, 64)
+        self.assertEqual((res["mixed"], res["tall_panels"]), (False, True))
+        self.api.set_panel_count(2)
+        self.assertTrue(self.api.get_arrangement()["tall_panels"])
+
+    def test_power_warning_counts_panel_area(self):
+        self.api.set_panel_count(2)
+        self.assertFalse(self.api.get_arrangement()["power_warning"])
+        self.api.set_panel_height(0, 64)
+        self.assertTrue(self.api.get_arrangement()["power_warning"])  # like 3 x 64x32
+        self.api.set_panel_count(1)
+        self.assertFalse(self.api.get_arrangement()["power_warning"])  # one 64x64 = 2 x 64x32
+
+
 class IdentifyApiTest(ApiTestCase):
+    def test_identify_sends_heights(self):
+        self.api.set_panel_count(2)
+        self.api.set_panel_height(1, 64)
+        self.assertTrue(self.api.identify("COM7")["ok"])
+        self.assertEqual(self.identify_calls, [("COM7", 2)])
+        self.assertEqual(self.identify_heights, [[32, 64]])
+
     def test_identify_uses_panel_count(self):
         self.api.set_panel_count(3)
         res = self.api.identify("COM7")
@@ -451,7 +542,7 @@ class FlashApiTest(ApiTestCase):
         regions = written(flasher)
         anim = pxg.unpack(regions[GIF_OFFSET])
         self.assertEqual((anim.chain, anim.brightness, anim.split), (4, 90, False))
-        self.assertEqual(anim.panels, [(p.x, p.y, p.rotation) for p in arr.panels])
+        self.assertEqual(anim.panels, [(p.x, p.y, p.rotation, p.height) for p in arr.panels])
         self.assertEqual([ms for _, ms in anim.frames], [f["ms"] for f in prev["frames"]])
         for (chain, _), shown in zip(anim.frames, prev["frames"]):
             canvas, cw, ch = layout.canvas_frame(chain, arr)
@@ -599,6 +690,7 @@ class FlashApiTest(ApiTestCase):
             "apply_preset": lambda: self.api.apply_preset("column"),
             "move_panel": lambda: self.api.move_panel(0, 10, 10),
             "rotate_panel": lambda: self.api.rotate_panel(0),
+            "set_panel_height": lambda: self.api.set_panel_height(0, 64),
             "render_preview": lambda: self.api.render_preview(PLACEMENT),
             "identify": lambda: self.api.identify("COM11"),
         }

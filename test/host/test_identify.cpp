@@ -27,9 +27,10 @@ struct Rgb {
 
 struct Canvas {
     int width;
+    int height;
     std::vector<Rgb> px;
     int out_of_range = 0;
-    explicit Canvas(int n) : width(kW * n), px(static_cast<size_t>(kW * n * kH), Rgb{0, 0, 0, false}) {}
+    Canvas(int n, int h) : width(kW * n), height(h), px(static_cast<size_t>(kW * n * h), Rgb{0, 0, 0, false}) {}
     const Rgb &at(int x, int y) const { return px[static_cast<size_t>(y * width + x)]; }
     bool lit(int x, int y) const {
         const Rgb &c = at(x, y);
@@ -37,10 +38,11 @@ struct Canvas {
     }
 };
 
-Canvas render(int n) {
-    Canvas c(n);
-    identify::draw(n, [&c](int x, int y, uint8_t r, uint8_t g, uint8_t b) {
-        if (x < 0 || x >= c.width || y < 0 || y >= kH) {
+// heights == nullptr: all panels 64x32 (the canvas is 32 rows); otherwise the canvas is 64 rows.
+Canvas render(int n, const uint8_t *heights = nullptr) {
+    Canvas c(n, heights == nullptr ? kH : 64);
+    identify::draw(n, heights, [&c](int x, int y, uint8_t r, uint8_t g, uint8_t b) {
+        if (x < 0 || x >= c.width || y < 0 || y >= c.height) {
             ++c.out_of_range;
             return;
         }
@@ -146,9 +148,46 @@ static void test_eight_panels() {
 
 static void test_invalid_n_draws_nothing() {
     int calls = 0;
-    identify::draw(0, [&calls](int, int, uint8_t, uint8_t, uint8_t) { ++calls; });
-    identify::draw(9, [&calls](int, int, uint8_t, uint8_t, uint8_t) { ++calls; });
+    identify::draw(0, nullptr, [&calls](int, int, uint8_t, uint8_t, uint8_t) { ++calls; });
+    identify::draw(9, nullptr, [&calls](int, int, uint8_t, uint8_t, uint8_t) { ++calls; });
+    const uint8_t bad[2] = {32, 48};
+    identify::draw(2, bad, [&calls](int, int, uint8_t, uint8_t, uint8_t) { ++calls; });
     CHECK(calls == 0);
+}
+
+static void test_64x64_panel_border_and_height() {
+    const uint8_t heights[2] = {32, 64};
+    const Canvas c = render(2, heights);
+    CHECK(c.out_of_range == 0);
+    CHECK(is_border_blue(c.at(0, 31)));    // 64x32 panel: bottom border at ly 31
+    CHECK(is_border_blue(c.at(64, 63)));   // 64x64 panel: bottom border at ly 63
+    CHECK(is_border_blue(c.at(127, 63)));
+    CHECK(is_border_blue(c.at(64, 40)));   // left edge runs the full 64 rows
+    CHECK(!c.lit(65, 62));
+    CHECK(!is_border_blue(c.at(64 + 10, 31)));  // no border across the middle of the tall panel
+    int below = 0;  // the 64x32 panel paints nothing below its own 32 rows
+    for (int y = 32; y < 64; ++y)
+        for (int x = 0; x < 64; ++x) below += c.at(x, y).set ? 1 : 0;
+    CHECK(below == 0);
+    int unset = 0;  // the tall panel is painted completely (background too)
+    for (int y = 0; y < 64; ++y)
+        for (int x = 64; x < 128; ++x) unset += c.at(x, y).set ? 0 : 1;
+    CHECK(unset == 0);
+    CHECK(lit_in(c, 64 + 6, 64 + 20, 5, 25) > 20);  // number in the same place on both sizes
+}
+
+static void test_all_32_heights_same_as_default() {
+    const uint8_t heights[2] = {32, 32};
+    Canvas a = render(2);
+    Canvas b(2, kH);
+    identify::draw(2, heights, [&b](int x, int y, uint8_t r, uint8_t g, uint8_t bl) {
+        if (x >= 0 && x < b.width && y >= 0 && y < b.height) b.px[static_cast<size_t>(y * b.width + x)] = Rgb{r, g, bl, true};
+    });
+    int diff = 0;
+    for (size_t i = 0; i < a.px.size(); ++i) {
+        diff += (a.px[i].r != b.px[i].r || a.px[i].g != b.px[i].g || a.px[i].b != b.px[i].b) ? 1 : 0;
+    }
+    CHECK(diff == 0);
 }
 
 int main() {
@@ -158,6 +197,8 @@ int main() {
     test_arrow_points_up();
     test_eight_panels();
     test_invalid_n_draws_nothing();
+    test_64x64_panel_border_and_height();
+    test_all_32_heights_same_as_default();
     if (g_failures != 0) {
         std::printf("%d check(s) failed\n", g_failures);
         return 1;

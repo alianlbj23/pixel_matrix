@@ -48,6 +48,7 @@ MSG_BAD_PORT = "板子的連接埠名稱不正確，請重新尋找板子"
 MSG_CANVAS_TOO_BIG = "面板排得太開了，整體範圍不能超過 {limit} x {limit} 個 LED，請把面板靠近一點"
 MSG_MOVE_OVERLAP = "面板不能重疊，已放回原位"
 MSG_ROTATE_OVERLAP = "轉了之後會跟其他面板重疊，請先把它移開一點再旋轉"
+MSG_BAD_HEIGHT = "面板尺寸只能是 64x32 或 64x64"
 MSG_SAVE_FAILED = "排列已更新，但無法儲存設定檔（下次開啟會恢復舊排列）："
 MSG_IDENTIFY_SHOWING = "辨識畫面還在顯示中，請稍候"
 MSG_FIRMWARE_UP_TO_DATE = "板子上的韌體已經是最新版，不需要更新"
@@ -151,8 +152,8 @@ def _placement_from(d) -> tuple:
 
 
 def _panel_rects(arr: layout.Arrangement) -> list:
-    return [{"index": p.index, "x": p.x, "y": p.y, "w": w, "h": h, "rotation": p.rotation}
-            for p in arr.panels for w, h in [layout.panel_size(p.rotation)]]
+    return [{"index": p.index, "x": p.x, "y": p.y, "w": w, "h": h, "rotation": p.rotation, "height": p.height}
+            for p in arr.panels for w, h in [layout.panel_size(p.rotation, p.height)]]
 
 
 def _keep_panels(rgb: bytes, cw: int, ch: int, rects: list) -> bytes:
@@ -234,7 +235,12 @@ class StudioApi:
     # ---- arrangement ----------------------------------------------------------
     def _arrangement_state(self, arr: layout.Arrangement) -> dict:
         return {"ok": True, "arrangement": layout.to_dict(arr), "grid": layout.grid_shape(arr) is not None,
-                "max_frames": pxg.max_frames(arr.n), "power_warning": arr.n >= 3}
+                "max_frames": pxg.max_frames(layout.heights(arr)),
+                # a 64x64 panel draws about as much as two 64x32: warn from three 64x32's worth
+                "power_warning": sum(layout.heights(arr)) >= 3 * layout.PANEL_H,
+                "mixed": layout.is_mixed(arr),
+                # any 64x64 makes the board drive HUB75 pin 8 (E): warn even if not mixed
+                "tall_panels": layout.drive_height(arr) > layout.PANEL_H}
 
     def _apply(self, arr: layout.Arrangement) -> dict:
         """Validates, stores and saves a new arrangement (call with _state held)."""
@@ -282,7 +288,7 @@ class StudioApi:
         def change(arr):
             if not isinstance(name, str):
                 return _fail("不認識的排列方式")
-            return self._apply(layout.preset(name, arr.n))
+            return self._apply(layout.preset(name, arr.n, layout.heights(arr)))
         return self._edit_arrangement(change)
 
     def _panel_index(self, arr, index) -> int:
@@ -317,6 +323,20 @@ class StudioApi:
             return self._apply(turned)
         return self._edit_arrangement(change)
 
+    def set_panel_height(self, index, height) -> dict:
+        """Panel `index` becomes 64x32 (height 32) or 64x64 (height 64); refused if it would overlap."""
+        def change(arr):
+            i = self._panel_index(arr, index)
+            try:
+                h = _as_int(height, min(layout.PANEL_HEIGHTS), max(layout.PANEL_HEIGHTS))
+            except ValueError as exc:
+                log.warning("bad panel height %r: %s", height, exc)
+                return _fail(MSG_BAD_HEIGHT)
+            if h not in layout.PANEL_HEIGHTS:
+                return _fail(MSG_BAD_HEIGHT)
+            return self._apply(layout.set_height(arr, i, h))
+        return self._edit_arrangement(change)
+
     # ---- GIF ------------------------------------------------------------------
     def open_gif(self, path: str) -> dict:
         locked = self._locked()
@@ -341,7 +361,7 @@ class StudioApi:
         """Canvas frames [(rgb, ms)] of size layout.bounds(arr) with the gaps between panels blacked out."""
         if src is None:
             raise gifproc.GifError(MSG_NO_GIF)
-        limit = pxg.max_frames(arr.n)
+        limit = pxg.max_frames(layout.heights(arr))
         if len(src.frames) > limit:
             raise gifproc.GifError(f"目前 {arr.n} 塊面板最多 {limit} 格，這個 GIF 有 {len(src.frames)} 格")
         cw, ch = layout.bounds(arr)
@@ -364,7 +384,7 @@ class StudioApi:
             return _fail(f"預覽失敗：{exc}")
         w, h = layout.bounds(arr)
         return {"ok": True, "width": w, "height": h, "panels": _panel_rects(arr), "brightness": brightness,
-                "max_frames": pxg.max_frames(arr.n),
+                "max_frames": pxg.max_frames(layout.heights(arr)),
                 "frames": [{"rgb_b64": base64.b64encode(rgb).decode("ascii"), "ms": ms} for rgb, ms in frames]}
 
     # ---- music ----------------------------------------------------------------
@@ -476,12 +496,13 @@ class StudioApi:
             if locked:
                 return locked
             n = self._arr.n
+            heights = layout.heights(self._arr)
         if self._clock() < self._identify_until:
             return _fail(MSG_IDENTIFY_SHOWING)
         if not self._lock.acquire(blocking=False):
             return _fail(MSG_BUSY)
         try:
-            message = self._identify(self._resolve_port(port), n)
+            message = self._identify(self._resolve_port(port), n, heights=heights)
             self._identify_until = self._clock() + IDENTIFY_HOLD_S
             return {"ok": True, "message": message}
         except serialcmd.NeedsFirmwareError as exc:

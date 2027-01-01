@@ -1,6 +1,7 @@
 // Host-side unit tests for main/cmd (USB command line parser). Run from the repo root:
 //   g++ -std=c++17 -Wall -Wextra -Werror -I main test/host/test_cmd.cpp main/cmd.cpp -o /tmp/t && /tmp/t
 #include <cstdio>
+#include <cstring>
 
 #include "cmd.h"
 
@@ -61,6 +62,39 @@ static void test_identify_errors() {
     check_error("PXB identify 2");
 }
 
+static bool heights_are(const char *line, int n, const int *want) {
+    const cmd::Result r = cmd::parse(line);
+    if (r.kind != cmd::Kind::Identify || r.n != n) return false;
+    for (int i = 0; i < n; ++i) {
+        if (r.heights[i] != want[i]) return false;
+    }
+    return true;
+}
+
+static bool error_is(const char *line, const char *reason) {
+    const cmd::Result r = cmd::parse(line);
+    return r.kind == cmd::Kind::Error && r.reason != nullptr && std::strcmp(r.reason, reason) == 0;
+}
+
+static void test_identify_heights() {
+    const int all32[2] = {32, 32};
+    const int mixed[2] = {32, 64};
+    const int eight64[8] = {64, 64, 64, 64, 64, 64, 64, 64};
+    CHECK(heights_are("PXB IDENTIFY 2", 2, all32));  // old Studio: every panel 64x32
+    CHECK(heights_are("PXB IDENTIFY 2 32 64", 2, mixed));
+    CHECK(heights_are("PXB IDENTIFY 2  32\t64\r\n", 2, mixed));
+    CHECK(heights_are("PXB IDENTIFY 8 64 64 64 64 64 64 64 64", 8, eight64));
+}
+
+static void test_identify_height_errors() {
+    CHECK(error_is("PXB IDENTIFY 2 32", "height count"));
+    CHECK(error_is("PXB IDENTIFY 2 32 64 32", "height count"));
+    CHECK(error_is("PXB IDENTIFY 2 32 48", "bad height"));
+    CHECK(error_is("PXB IDENTIFY 1 064", "bad height"));
+    CHECK(error_is("PXB IDENTIFY 1 6", "bad height"));
+    CHECK(error_is("PXB IDENTIFY 1 x", "bad height"));
+}
+
 static void test_not_for_us() {
     check_none("hello");
     check_none("");
@@ -81,6 +115,8 @@ static void test_error_reason_is_one_line() {
 int main() {
     test_identify_valid();
     test_identify_errors();
+    test_identify_heights();
+    test_identify_height_errors();
     test_not_for_us();
     test_error_reason_is_one_line();
     if (g_failures != 0) {

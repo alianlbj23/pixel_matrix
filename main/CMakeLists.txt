@@ -1,5 +1,5 @@
 idf_component_register(SRCS "main.cpp" "font5x7.cpp" "tone.cpp" "audio.cpp" "cmd.cpp" "identify.cpp"
-                            "media.cpp" "mp3_player.cpp" "pxg.cpp" "pxa.cpp" "crc32.cpp"
+                            "media.cpp" "mp3_player.cpp" "pxg.cpp" "pxa.cpp" "crc32.cpp" "rowmap.cpp" "colordepth.cpp"
                        INCLUDE_DIRS "."
                        REQUIRES ESP32-HUB75-MatrixPanel-DMA esp_codec_dev esp_driver_i2c esp_driver_i2s
                                 esp_audio_codec esp_partition esp_driver_usb_serial_jtag)

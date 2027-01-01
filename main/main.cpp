@@ -1,8 +1,10 @@
-// pixel-board: 1..kMaxPanels chained 64x32 HUB75 panels + speaker.
+// pixel-board: 1..kMaxPanels chained 64x32 / 64x64 HUB75 panels (sizes may be mixed) + speaker.
 // Shows full red, green and blue for 1 s each, "HELLO" with a startup jingle, then loops the
 // PXG animation from the `gif` partition forever (or "NO GIF" if it is missing/invalid) while
 // MP3s loop in the background. Panel count and brightness come from the PXG header.
-// "PXB IDENTIFY <n>" on the USB Serial/JTAG console shows each panel's number and "up" arrow for 5 s.
+// "PXB IDENTIFY <n> [h1 .. hn]" on the USB Serial/JTAG console shows each panel's number and "up"
+// arrow for 5 s. A chain with any 64x64 panel is driven with 64 rows; 64x32 panels on it get each
+// row written twice (see rowmap.h).
 #include <cstdio>
 #include <memory>
 #include <new>
@@ -11,6 +13,7 @@
 #include "audio.h"
 #include "board_config.h"
 #include "cmd.h"
+#include "colordepth.h"
 #include "driver/usb_serial_jtag.h"
 #include "driver/usb_serial_jtag_vfs.h"
 #include "esp_heap_caps.h"
@@ -24,6 +27,7 @@
 #include "identify.h"
 #include "mp3_player.h"
 #include "pxg.h"
+#include "rowmap.h"
 
 namespace {
 
@@ -42,6 +46,11 @@ constexpr UBaseType_t kCmdTaskPriority = 3;
 constexpr BaseType_t kDisplayCore = 0;  // mp3 player runs on core 1
 constexpr uint32_t kUsbTxBufferSize = 1024;
 constexpr uint32_t kUsbRxBufferSize = 256;
+// Colour depths tried in order when the DMA buffers do not fit (8 x 64x64 needs ~256 KB at depth 8).
+constexpr uint8_t kColorDepths[] = {8, 7, 6, 5};
+// Internal DMA RAM the display must leave free at boot for audio, the MP3 player and the USB
+// command task, which are set up after it. Estimate; tune from the "heap after HUB75 init" log.
+constexpr size_t kBootDmaReserve = 64 * 1024;
 
 // Exposes the protected DMA bus so the panel can be torn down completely (see destroy_panel()).
 class Hub75Panel : public MatrixPanel_I2S_DMA {
@@ -67,16 +76,25 @@ template struct PrivateMember<BusDmaChan, &Bus_Parallel16::dma_chan>;
 
 gdma_channel_handle_t &dma_chan_of(Hub75Panel &panel) { return panel.bus().*bus_dma_chan_member(BusDmaChan{}); }
 
-// Guards g_panel, g_canvas_width and g_resting_text. DMA keeps refreshing the panel from the
-// object's buffers, so g_panel must stay alive while anything is shown.
+// Guards g_panel, g_canvas_width, g_cur_* and g_resting_text. DMA keeps refreshing the panel from
+// the object's buffers, so g_panel must stay alive while anything is shown.
 SemaphoreHandle_t g_display_mutex = nullptr;
 std::unique_ptr<Hub75Panel> g_panel;
 int g_canvas_width = kPanelWidth;      // 64 * chain of the current panel object
+uint8_t g_cur_chain = 0;               // panels of the current panel object
+uint8_t g_cur_heights[kMaxPanels] = {};
+uint8_t g_cur_drive_h = kPanelHeight;  // rows the current panel object drives (32 or 64)
+uint8_t g_color_map[256];              // input level -> level to hand the library at the current depth
+uint8_t g_cur_depth = 0;               // colour depth of the current panel object
+uint8_t g_boot_depth = 8;              // colour depth chosen at boot; identify/restore never go above it
 const char *g_resting_text = nullptr;  // static text to redraw after identify (nullptr: none)
 
 // The configuration the display returns to after identify; set once in app_main.
 uint8_t g_chain = kPanelChain;
 uint8_t g_brightness = kPanelBrightness;
+uint8_t g_heights[kMaxPanels] = {kPanelHeight, kPanelHeight, kPanelHeight, kPanelHeight,
+                                 kPanelHeight, kPanelHeight, kPanelHeight, kPanelHeight};
+static_assert(kMaxPanels == 8, "g_heights initializer lists kMaxPanels entries");
 
 pxg::View g_gif{};  // points into the gif partition mapping, kept for the program's lifetime
 
@@ -110,8 +128,9 @@ bool load_gif(pxg::View *out) {
         esp_partition_munmap(handle);
         return false;
     }
-    ESP_LOGI(TAG, "pxg: %u frame(s), chain=%u brightness=%u swap=%d", static_cast<unsigned>(out->frame_count),
-             static_cast<unsigned>(out->chain), static_cast<unsigned>(out->brightness), out->swap ? 1 : 0);
+    ESP_LOGI(TAG, "pxg: v%u, %u frame(s), chain=%u rows=%u brightness=%u swap=%d", static_cast<unsigned>(out->version),
+             static_cast<unsigned>(out->frame_count), static_cast<unsigned>(out->chain),
+             static_cast<unsigned>(out->drive_height), static_cast<unsigned>(out->brightness), out->swap ? 1 : 0);
     return true;
 }
 
@@ -137,48 +156,100 @@ void destroy_panel() {
     g_panel.reset();  // frees the DMA frame buffers and descriptors
 }
 
-// Caller holds g_display_mutex. Replaces the panel object with one for `chain` panels.
-bool create_panel(uint8_t chain, uint8_t brightness) {
+// Caller holds g_display_mutex. Replaces the panel object with one for `chain` panels of the given
+// heights (32 or 64 each). The chain is driven with 64 rows if any panel is 64 high. Colour depths
+// up to `max_depth` are tried in kColorDepths order; a depth is taken once begin() succeeds and at
+// least `reserve` bytes of internal DMA RAM are left (reserve 0: any success).
+bool create_panel(uint8_t chain, const uint8_t *heights, uint8_t brightness, size_t reserve, uint8_t max_depth) {
     if (chain < 1 || chain > kMaxPanels) {
         ESP_LOGE(TAG, "HUB75 init FAILED: chain %u out of range 1..%d", static_cast<unsigned>(chain), kMaxPanels);
         return false;
+    }
+    uint8_t drive_h = kPanelHeight;
+    for (int i = 0; i < chain; ++i) {
+        if (heights[i] != 32 && heights[i] != 64) {
+            ESP_LOGE(TAG, "HUB75 init FAILED: panel %d height %u is not 32 or 64", i + 1,
+                     static_cast<unsigned>(heights[i]));
+            return false;
+        }
+        if (heights[i] > drive_h) drive_h = heights[i];
     }
     destroy_panel();
     log_dma_heap("before HUB75 init");
     HUB75_I2S_CFG::i2s_pins pins = {kPinR1, kPinG1, kPinB1, kPinR2, kPinG2, kPinB2, kPinA,
                                     kPinB,  kPinC,  kPinD,  kPinE,  kPinLat, kPinOe, kPinClk};
-    HUB75_I2S_CFG cfg(kPanelWidth, kPanelHeight, chain, pins);
-    cfg.driver = HUB75_I2S_CFG::SHIFTREG;
-    cfg.clkphase = kPanelClkPhase;
-
-    g_panel.reset(new (std::nothrow) Hub75Panel(cfg));
-    if (!g_panel) {
-        ESP_LOGE(TAG, "HUB75 init FAILED: out of memory creating panel object");
+    constexpr uint32_t kDmaCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA;
+    auto try_depth = [&](uint8_t d, size_t *free_after) {
+        HUB75_I2S_CFG cfg(kPanelWidth, drive_h, chain, pins);
+        cfg.driver = HUB75_I2S_CFG::SHIFTREG;
+        cfg.clkphase = kPanelClkPhase;
+        cfg.setPixelColorDepthBits(d);
+        g_panel.reset(new (std::nothrow) Hub75Panel(cfg));
+        if (!g_panel) {
+            ESP_LOGE(TAG, "HUB75: out of memory creating the panel object (depth %u)", static_cast<unsigned>(d));
+            return false;
+        }
+        dma_chan_of(*g_panel) = nullptr;  // left uninitialised by the library until begin() allocates it
+        if (!g_panel->begin()) {
+            ESP_LOGW(TAG, "HUB75 begin() failed at colour depth %u (64x%u chain=%u): DMA buffer or GPIO setup",
+                     static_cast<unsigned>(d), static_cast<unsigned>(drive_h), static_cast<unsigned>(chain));
+            destroy_panel();
+            log_dma_heap("after failed HUB75 init");
+            return false;
+        }
+        *free_after = heap_caps_get_free_size(kDmaCaps);
+        if (*free_after < reserve) {
+            ESP_LOGW(TAG, "HUB75 at colour depth %u leaves %u bytes of DMA RAM, below the %u reserved for audio/USB",
+                     static_cast<unsigned>(d), static_cast<unsigned>(*free_after), static_cast<unsigned>(reserve));
+        }
+        return true;
+    };
+    size_t first = 0;  // skip the depths above max_depth (kColorDepths is in falling order)
+    while (first < sizeof(kColorDepths) && kColorDepths[first] > max_depth) ++first;
+    const uint8_t depth = colordepth::select(kColorDepths + first, sizeof(kColorDepths) - first, reserve, try_depth,
+                                             [] { destroy_panel(); });
+    if (depth == 0) {
+        ESP_LOGE(TAG, "HUB75 init FAILED: no colour depth fits, chain=%u rows=%u", static_cast<unsigned>(chain),
+                 static_cast<unsigned>(drive_h));
         return false;
     }
-    dma_chan_of(*g_panel) = nullptr;  // left uninitialised by the library until begin() allocates it
-    if (!g_panel->begin()) {
-        ESP_LOGE(TAG, "HUB75 init FAILED: begin() returned false (DMA buffer or GPIO setup), chain=%u",
-                 static_cast<unsigned>(chain));
-        destroy_panel();
-        log_dma_heap("after failed HUB75 init");
-        return false;
-    }
+    colordepth::build_compensation(lumConvTab_8bit, depth, g_color_map);
     g_panel->setBrightness8(brightness);
     g_panel->clearScreen();
     g_canvas_width = kPanelWidth * chain;
-    ESP_LOGI(TAG, "HUB75 init OK: %ux%u chain=%u clkphase=%s brightness=%u/255",
-             static_cast<unsigned>(kPanelWidth), static_cast<unsigned>(kPanelHeight),
-             static_cast<unsigned>(chain), kPanelClkPhase ? "true" : "false", static_cast<unsigned>(brightness));
+    g_cur_chain = chain;
+    g_cur_drive_h = drive_h;
+    g_cur_depth = depth;
+    for (int i = 0; i < kMaxPanels; ++i) g_cur_heights[i] = i < chain ? heights[i] : 0;
+    ESP_LOGI(TAG, "HUB75 init OK: %ux%u chain=%u depth=%u clkphase=%s brightness=%u/255",
+             static_cast<unsigned>(kPanelWidth), static_cast<unsigned>(drive_h), static_cast<unsigned>(chain),
+             static_cast<unsigned>(depth), kPanelClkPhase ? "true" : "false", static_cast<unsigned>(brightness));
+    if (depth != kColorDepths[0]) {
+        ESP_LOGW(TAG, "HUB75: colour depth lowered to %u bits to fit the DMA buffers", static_cast<unsigned>(depth));
+    }
     log_dma_heap("after HUB75 init");
     return true;
+}
+
+// Caller holds g_display_mutex. Draws chain pixel (x, y) (panel x / 64, panel-local row y) on the
+// driver rows rowmap picks for that panel's height; pixels outside the panel are ignored.
+void put_pixel(int x, int y, uint8_t r, uint8_t g, uint8_t b) {
+    if (!g_panel || x < 0 || x >= g_canvas_width) return;
+    const int panel = x / kPanelWidth;
+    if (panel >= g_cur_chain) return;
+    int rows[2];
+    const int count = rowmap::drive_rows(g_cur_heights[panel], g_cur_drive_h, y, rows);
+    const uint8_t mr = g_color_map[r], mg = g_color_map[g], mb = g_color_map[b];
+    for (int i = 0; i < count; ++i) {
+        g_panel->drawPixelRGB888(static_cast<int16_t>(x), static_cast<int16_t>(rows[i]), mr, mg, mb);
+    }
 }
 
 void show_color(const char *name, uint8_t r, uint8_t g, uint8_t b) {
     ESP_LOGI(TAG, "fill %s", name);
     {
         DisplayLock lock;
-        if (g_panel) g_panel->fillScreenRGB888(r, g, b);
+        if (g_panel) g_panel->fillScreenRGB888(g_color_map[r], g_color_map[g], g_color_map[b]);
     }
     vTaskDelay(kColorHoldTicks);
 }
@@ -189,9 +260,7 @@ void draw_text_centered(const char *text) {
     g_panel->clearScreen();
     const int x = (g_canvas_width - font5x7::text_width(text)) / 2;
     const int y = (kPanelHeight - font5x7::kGlyphHeight) / 2;
-    const int unsupported = font5x7::draw_text(text, x, y, [](int px, int py) {
-        g_panel->drawPixelRGB888(static_cast<int16_t>(px), static_cast<int16_t>(py), 255, 255, 255);
-    });
+    const int unsupported = font5x7::draw_text(text, x, y, [](int px, int py) { put_pixel(px, py, 255, 255, 255); });
     if (unsupported > 0) {
         ESP_LOGW(TAG, "text \"%s\": %d character(s) not in font, left blank", text, unsupported);
     }
@@ -205,14 +274,22 @@ void show_text_centered(const char *text) {
     ESP_LOGI(TAG, "showing text \"%s\"", text);
 }
 
-// Caller holds g_display_mutex.
+// Caller holds g_display_mutex. v3 frames are panel-major, v1/v2 one row-major 64*chain x 32 image.
 void draw_gif_frame(const pxg::View &gif, uint16_t index) {
     const uint8_t *p = gif.frames + static_cast<size_t>(index) * gif.frame_bytes;
+    if (gif.panel_major) {
+        for (int i = 0; i < gif.chain; ++i) {
+            const int ox = pxg::kPanelW * i;
+            for (int y = 0; y < gif.heights[i]; ++y) {
+                for (int x = 0; x < pxg::kPanelW; ++x, p += 3) put_pixel(ox + x, y, p[0], p[1], p[2]);
+            }
+        }
+        return;
+    }
     const int width = pxg::kPanelW * gif.chain;
     for (int y = 0; y < pxg::kPanelH; ++y) {
         for (int x = 0; x < width; ++x, p += 3) {
-            g_panel->drawPixelRGB888(static_cast<int16_t>(pxg::panel_x(x, gif.chain, gif.swap)),
-                                     static_cast<int16_t>(y), p[0], p[1], p[2]);
+            put_pixel(pxg::panel_x(x, gif.chain, gif.swap), y, p[0], p[1], p[2]);
         }
     }
 }
@@ -245,24 +322,24 @@ void reply_error(const char *reason) {
 // Caller holds g_display_mutex. Back to the normal panel and whatever static text was showing;
 // the GIF task redraws its next frame on its own.
 void restore_display() {
-    if (!create_panel(g_chain, g_brightness)) {
+    if (!create_panel(g_chain, g_heights, g_brightness, 0, g_boot_depth)) {
         ESP_LOGE(TAG, "identify: could not restore the %u-panel display", static_cast<unsigned>(g_chain));
         return;
     }
     if (g_resting_text != nullptr) draw_text_centered(g_resting_text);
 }
 
-void run_identify(int n) {
+void run_identify(int n, const uint8_t *heights) {
     DisplayLock lock;
     ESP_LOGI(TAG, "identify: showing %d panel(s) for 5 s", n);
-    if (!create_panel(static_cast<uint8_t>(n), g_brightness)) {
+    // No reserve check (audio is running and owns its memory), but never above the boot depth so the
+    // 5 s identify screen does not take memory the MP3 player may need while it shows.
+    if (!create_panel(static_cast<uint8_t>(n), heights, g_brightness, 0, g_boot_depth)) {
         reply_error("panel init failed");
         restore_display();
         return;
     }
-    identify::draw(n, [](int x, int y, uint8_t r, uint8_t g, uint8_t b) {
-        g_panel->drawPixelRGB888(static_cast<int16_t>(x), static_cast<int16_t>(y), r, g, b);
-    });
+    identify::draw(n, heights, put_pixel);
     reply_ok_identify(n);
     vTaskDelay(kIdentifyHoldTicks);
     restore_display();
@@ -279,7 +356,7 @@ void handle_line(const char *line) {
             reply_error(r.reason);
             break;
         case cmd::Kind::Identify:
-            run_identify(r.n);
+            run_identify(r.n, r.heights);
             break;
     }
 }
@@ -334,7 +411,7 @@ void start_cmd_task() {
         ESP_LOGE(TAG, "could not start command task, commands disabled");
         return;
     }
-    ESP_LOGI(TAG, "USB commands ready (PXB IDENTIFY <1..%d>)", kMaxPanels);
+    ESP_LOGI(TAG, "USB commands ready (PXB IDENTIFY <1..%d> [heights])", kMaxPanels);
 }
 
 // Rising C-major arpeggio. Audio problems are logged but never stop the display.
@@ -370,23 +447,33 @@ extern "C" void app_main(void) {
     bool have_gif = load_gif(&g_gif);
     g_chain = have_gif ? g_gif.chain : kPanelChain;
     g_brightness = have_gif ? g_gif.brightness : kPanelBrightness;
+    bool all_default_height = true;
+    if (have_gif) {
+        for (int i = 0; i < g_gif.chain; ++i) {
+            g_heights[i] = g_gif.heights[i];
+            all_default_height = all_default_height && g_heights[i] == kPanelHeight;
+        }
+    }
     bool panel_ok;
     {
         DisplayLock lock;
-        panel_ok = create_panel(g_chain, g_brightness);
-        if (!panel_ok && (g_chain != kPanelChain || g_brightness != kPanelBrightness)) {
-            ESP_LOGW(TAG, "retrying HUB75 init with the default chain=%u brightness=%u",
-                     static_cast<unsigned>(kPanelChain), static_cast<unsigned>(kPanelBrightness));
+        panel_ok = create_panel(g_chain, g_heights, g_brightness, kBootDmaReserve, kColorDepths[0]);
+        if (!panel_ok && (g_chain != kPanelChain || g_brightness != kPanelBrightness || !all_default_height)) {
+            ESP_LOGW(TAG, "retrying HUB75 init with the default chain=%u (64x%u) brightness=%u",
+                     static_cast<unsigned>(kPanelChain), static_cast<unsigned>(kPanelHeight),
+                     static_cast<unsigned>(kPanelBrightness));
             g_chain = kPanelChain;
             g_brightness = kPanelBrightness;
-            panel_ok = create_panel(g_chain, g_brightness);
-            if (panel_ok && have_gif && g_gif.chain != g_chain) {
-                ESP_LOGE(TAG, "GIF is laid out for %u panel(s), not playing it on the fallback display",
+            for (uint8_t &h : g_heights) h = kPanelHeight;
+            panel_ok = create_panel(g_chain, g_heights, g_brightness, kBootDmaReserve, kColorDepths[0]);
+            if (panel_ok && have_gif && (g_gif.chain != g_chain || !all_default_height)) {
+                ESP_LOGE(TAG, "GIF is laid out for %u panel(s) of other sizes, not playing it on the fallback display",
                          static_cast<unsigned>(g_gif.chain));
                 have_gif = false;
             }
         }
     }
+    if (panel_ok) g_boot_depth = g_cur_depth;
     start_cmd_task();  // even without a display, so PixelBoard Studio can still reach the board
     if (!panel_ok) {
         ESP_LOGE(TAG, "no display: HUB75 init failed, only USB commands are available");

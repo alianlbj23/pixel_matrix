@@ -67,8 +67,9 @@
         <button id="install-fw" class="ghost">安裝/更新韌體</button>
       </div>
       <div id="arrange-area" class="arrange-area lockable"></div>
-      <p class="hint muted">按「辨識面板」，每塊實物面板會顯示自己的編號和指向上方的箭頭。把方塊拖成跟實物一樣的位置，靠近時會自動對齊；點一下方塊可以旋轉。1 號是最靠近控制板的那塊。</p>
+      <p class="hint muted">按「辨識面板」，每塊實物面板會顯示自己的編號和指向上方的箭頭。把方塊拖成跟實物一樣的位置，靠近時會自動對齊；點一下方塊可以旋轉；點方塊角落的「64×32 / 64×64」切換面板尺寸。1 號是最靠近控制板的那塊。</p>
       <p id="power-warning" class="warning" hidden>多塊面板需要夠大的 5V 電源，不能只靠 USB 供電</p>
+      <p id="pin8-warning" class="warning" hidden>設成 64×64 時板子會使用排線第 8 腳（E）。同一串裡的 64×32 面板，請先確認輸入座第 8 腳不是 GND；如果你的面板其實都是 64×32，請把尺寸改回 64×32（檢查方法見說明文件）</p>
     </section>
 
     <section class="card settings-card">

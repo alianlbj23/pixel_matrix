@@ -126,6 +126,16 @@ do_tests() {
             'g++ -std=c++17 -Wall -Wextra -Werror -I main test/host/test_identify.cpp main/identify.cpp main/font5x7.cpp -o "$1" && "$1"' _ "$out"
         rc=$?
     fi
+    if [[ $rc -eq 0 ]]; then
+        run_step "Host unit tests (rowmap)" bash -c \
+            'g++ -std=c++17 -Wall -Wextra -Werror -I main test/host/test_rowmap.cpp main/rowmap.cpp -o "$1" && "$1"' _ "$out"
+        rc=$?
+    fi
+    if [[ $rc -eq 0 ]]; then
+        run_step "Host unit tests (colordepth)" bash -c \
+            'g++ -std=c++17 -Wall -Wextra -Werror -I main -I managed_components/ESP32-HUB75-MatrixPanel-DMA/src test/host/test_colordepth.cpp main/colordepth.cpp -o "$1" && "$1"' _ "$out"
+        rc=$?
+    fi
     rm -f "$out"
     [[ $rc -eq 0 ]] || return $rc
     ensure_studio_venv || return 1

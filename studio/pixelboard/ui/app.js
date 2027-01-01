@@ -7,7 +7,8 @@ const $ = (id) => document.getElementById(id);
 const api = () => window.pywebview.api;
 
 const PANEL_W = 64;
-const PANEL_H = 32;
+const PANEL_H = 32;            // default panel height; a panel is 64x32 or 64x64
+const PANEL_HEIGHTS = [32, 64];
 const MAX_PANELS = 8;
 const ROTATIONS = [0, 90, 180, 270];
 const ARROWS = { 0: "↑", 90: "→", 180: "↓", 270: "←" };   // points at the panel's "up" edge (ly = 0)
@@ -15,7 +16,8 @@ const ARROWS = { 0: "↑", 90: "→", 180: "↓", 270: "←" };   // points at t
 // GIF placement on the arrangement canvas (sent to render_preview / prepare_flash).
 const layout = { split: false, offset_x: 0, offset_y: 0, scale: 1.0, brightness: 90 };
 // Panel arrangement as last returned by the backend.
-const arrangement = { panels: [{ index: 0, x: 0, y: 0, rotation: 0 }], grid: true, max_frames: 64, power_warning: false };
+const arrangement = { panels: [{ index: 0, x: 0, y: 0, rotation: 0, height: PANEL_H }], grid: true, max_frames: 64,
+  power_warning: false, mixed: false, tall_panels: false };
 const preview = { frames: [], width: PANEL_W, height: PANEL_H, panels: [], index: 0, playing: true, timer: null, lut: null };
 let hasGif = false;
 let auditionIndex = -1;   // track being auditioned, -1 when stopped
@@ -247,12 +249,12 @@ const EDIT_MAX_SCALE = 3;    // CSS px per LED
 const DRAG_THRESHOLD = 4;    // CSS px of mouse movement before a press counts as a drag (else: rotate)
 const editor = { scale: 1, drag: null };
 
-const panelSize = (rotation) => (rotation === 90 || rotation === 270 ? [PANEL_H, PANEL_W] : [PANEL_W, PANEL_H]);
+const panelSize = (rotation, height) => (rotation === 90 || rotation === 270 ? [height, PANEL_W] : [PANEL_W, height]);
 
 function panelRects(panels) {
   return panels.map((p) => {
-    const [w, h] = panelSize(p.rotation);
-    return { index: p.index, x: p.x, y: p.y, w, h, rotation: p.rotation };
+    const [w, h] = panelSize(p.rotation, p.height);
+    return { index: p.index, x: p.x, y: p.y, w, h, rotation: p.rotation, height: p.height };
   });
 }
 
@@ -262,15 +264,17 @@ function acceptArrangement(res) {
   const okInt = (v, lo, hi) => Number.isInteger(v) && v >= lo && v <= hi;
   if (!a || !Array.isArray(a.panels) || a.panels.length < 1 || a.panels.length > MAX_PANELS
       || !a.panels.every((p, i) => p && p.index === i && okInt(p.x, 0, 1024) && okInt(p.y, 0, 1024)
-        && ROTATIONS.includes(p.rotation))
+        && ROTATIONS.includes(p.rotation) && PANEL_HEIGHTS.includes(p.height))
       || typeof res.grid !== "boolean" || !okInt(res.max_frames, 1, 1000)) {
     console.error("bad arrangement state", res);
     return false;
   }
-  arrangement.panels = a.panels.map((p) => ({ index: p.index, x: p.x, y: p.y, rotation: p.rotation }));
+  arrangement.panels = a.panels.map((p) => ({ index: p.index, x: p.x, y: p.y, rotation: p.rotation, height: p.height }));
   arrangement.grid = res.grid;
   arrangement.max_frames = res.max_frames;
   arrangement.power_warning = res.power_warning === true;
+  arrangement.mixed = res.mixed === true;
+  arrangement.tall_panels = res.tall_panels === true;
   if (!arrangement.grid) layout.split = false;   // "每塊一份" only exists for grid arrangements
   return true;
 }
@@ -290,6 +294,7 @@ function drawArrangement() {
   $("panel-count").textContent = `${n} 塊`;
   $("arrange-info").textContent = `GIF 最多 ${arrangement.max_frames} 格`;
   $("power-warning").hidden = !arrangement.power_warning;
+  $("pin8-warning").hidden = !arrangement.tall_panels;
 }
 
 function makeTile(p, s) {
@@ -297,7 +302,7 @@ function makeTile(p, s) {
   tile.className = "tile";
   tile.dataset.index = p.index;
   placeTile(tile, p.x, p.y, p.w, p.h, s);
-  tile.title = `第 ${p.index + 1} 塊（拖曳移動，點一下旋轉）`;
+  tile.title = `第 ${p.index + 1} 塊，64×${p.height}（拖曳移動，點一下旋轉）`;
   const side = Math.min(p.w, p.h) * s;
   const num = document.createElement("span");
   num.className = "num";
@@ -307,7 +312,19 @@ function makeTile(p, s) {
   arrow.className = `arrow up-${p.rotation}`;
   arrow.textContent = ARROWS[p.rotation];
   arrow.style.fontSize = `${Math.max(9, Math.round(side * 0.32))}px`;
-  tile.append(num, arrow);
+  const size = document.createElement("button");
+  size.type = "button";
+  size.className = "size";
+  size.textContent = `64×${p.height}`;
+  size.title = "切換這塊面板的尺寸（64×32 / 64×64）";
+  size.style.fontSize = `${Math.max(9, Math.min(12, Math.round(side * 0.14)))}px`;
+  size.addEventListener("pointerdown", (e) => e.stopPropagation());   // not a drag or a rotate
+  size.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const next = p.height === 64 ? 32 : 64;
+    arrangeCall(() => api().set_panel_height(p.index, next));
+  });
+  tile.append(num, arrow, size);
   tile.addEventListener("pointerdown", (e) => startTileDrag(e, tile, p));
   return tile;
 }

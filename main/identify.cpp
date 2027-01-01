@@ -7,7 +7,6 @@ namespace identify {
 namespace {
 
 constexpr int kW = kPanelWidth;
-constexpr int kH = kPanelHeight;
 constexpr int kScale = 3;
 constexpr int kNumberX = 6;  // panel-local top-left of the 3x panel number
 constexpr int kNumberY = 5;
@@ -34,13 +33,17 @@ void draw_big_char(const SetPixel &set_pixel, char ch, int x, int y, Color c) {
 
 }  // namespace
 
-void draw(int n, const SetPixel &set_pixel) {
+void draw(int n, const uint8_t *heights, const SetPixel &set_pixel) {
     if (n < 1 || n > kMaxPanels) return;
+    for (int i = 0; heights != nullptr && i < n; ++i) {
+        if (heights[i] != 32 && heights[i] != 64) return;
+    }
     for (int i = 0; i < n; ++i) {
         const int ox = kW * i;
-        for (int ly = 0; ly < kH; ++ly) {
+        const int h = heights == nullptr ? kPanelHeight : heights[i];
+        for (int ly = 0; ly < h; ++ly) {
             for (int lx = 0; lx < kW; ++lx) {
-                const bool edge = lx == 0 || lx == kW - 1 || ly == 0 || ly == kH - 1;
+                const bool edge = lx == 0 || lx == kW - 1 || ly == 0 || ly == h - 1;
                 const Color c = edge ? kBorder : kBackground;
                 set_pixel(ox + lx, ly, c.r, c.g, c.b);
             }

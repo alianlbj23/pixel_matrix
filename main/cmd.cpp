@@ -27,14 +27,14 @@ const char *next_token(const char *p, char *out, size_t out_size, size_t *len) {
     return p + n;
 }
 
-Result error(const char *reason) { return Result{Kind::Error, 0, reason}; }
+Result error(const char *reason) { return Result{Kind::Error, 0, reason, {}}; }
 
 }  // namespace
 
 Result parse(const char *line) {
-    if (line == nullptr) return Result{Kind::None, 0, nullptr};
+    if (line == nullptr) return Result{Kind::None, 0, nullptr, {}};
     const char *p = skip_spaces(line);
-    if (std::strncmp(p, "PXB", 3) != 0) return Result{Kind::None, 0, nullptr};
+    if (std::strncmp(p, "PXB", 3) != 0) return Result{Kind::None, 0, nullptr, {}};
 
     char token[16];
     size_t len = 0;
@@ -53,9 +53,26 @@ Result parse(const char *line) {
     const int n = token[0] - '0';
     if (n < 1 || n > kMaxPanels) return error("panel count out of range");
 
-    next_token(p, token, sizeof(token), &len);
-    if (len != 0) return error("too many arguments");
-    return Result{Kind::Identify, n, nullptr};
+    Result ok{Kind::Identify, n, nullptr, {}};
+    int given = 0;
+    for (;;) {
+        p = next_token(p, token, sizeof(token), &len);
+        if (len == 0) break;
+        if (given == n) return error("height count");
+        if (std::strcmp(token, "32") == 0 && len == 2) {
+            ok.heights[given] = 32;
+        } else if (std::strcmp(token, "64") == 0 && len == 2) {
+            ok.heights[given] = 64;
+        } else {
+            return error("bad height");
+        }
+        ++given;
+    }
+    if (given != 0 && given != n) return error("height count");
+    if (given == 0) {
+        for (int i = 0; i < n; ++i) ok.heights[i] = 32;  // older Studio: every panel 64x32
+    }
+    return ok;
 }
 
 }  // namespace cmd

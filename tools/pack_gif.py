@@ -1,4 +1,4 @@
-"""Converts a GIF into a PXG1 image for the board's `gif` partition (developer tool).
+"""Converts a GIF into a PXG image for the board's `gif` partition (developer tool).
 
 Used by menu.sh "Convert GIF"; the result (assets/gif.pxg) is flashed by `idf.py flash`.
 PixelBoard Studio does the same thing with a GUI.
@@ -30,8 +30,10 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", help="source .gif")
     parser.add_argument("output", help="output .pxg")
-    parser.add_argument("--layout", help="arrangement JSON (Studio's layout.json); overrides --chain")
-    parser.add_argument("--chain", type=int, default=1, help="panels in a row, 1..8 (ignored with --layout)")
+    parser.add_argument("--layout", help="arrangement JSON (Studio's layout.json, may set 64x64 panels); "
+                                         "overrides --chain")
+    parser.add_argument("--chain", type=int, default=1,
+                        help="64x32 panels in a row, 1..8 (ignored with --layout)")
     parser.add_argument("--split", action="store_true", help="one part of the GIF per panel")
     parser.add_argument("--brightness", type=int, default=90, help="panel brightness 10..128")
     args = parser.parse_args(argv)
@@ -60,7 +62,8 @@ def main(argv=None) -> int:
     except OSError as exc:
         log.error("cannot write %s: %s", out, exc)
         return 1
-    log.info("wrote %s: %d frame(s), chain %d, %d bytes", out, len(frames), arr.n, len(data))
+    sizes = " ".join(f"64x{h}" for h in layout.heights(arr))
+    log.info("wrote %s: %d frame(s), chain %d (%s), %d bytes", out, len(frames), arr.n, sizes, len(data))
     return 0
 
 
